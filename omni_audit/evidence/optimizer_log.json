@@ -213,11 +213,6 @@
   {
    "pass": 0,
    "line": 94,
-   "token": "an"
-  },
-  {
-   "pass": 0,
-   "line": 94,
    "token": "by"
   },
   {
@@ -285,18 +280,16 @@
  "passes": [
   {
    "pass": 0,
-   "accepted": 56,
-   "tokens": 2872,
-   "seconds": 0.2
+   "accepted": 55,
+   "tokens": 2872
   },
   {
    "pass": 1,
    "accepted": 0,
-   "tokens": 2872,
-   "seconds": 0.0
+   "tokens": 2872
   }
  ],
- "start_tokens": 2929,
+ "start_tokens": 2928,
  "final_tokens": 2872,
  "rejected_count": 0
 }

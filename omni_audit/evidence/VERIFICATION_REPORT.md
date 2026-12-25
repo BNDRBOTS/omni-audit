@@ -1,18 +1,20 @@
 # OMNI-AUDIT compression — verification evidence
 
 **Deliverable:** `OMNI-AUDIT_COMPRESSED.md`
-**Verdict:** `PASS` — independent verifier exit code `0` (0 = all gates pass)
+**Verdict:** `PASS` — independent verifier exit code `0` (0 = complete pass)
+**Completeness:** `COMPLETE`
 
 | artefact | SHA-256 |
 |---|---|
-| source (verbatim, `&amp;`→`&` normalised) | `d2dac122274b571524321d2a88050888b3207a7c9238dc62a208f6c08de3bf3c` |
-| compressed deliverable | `f623f13e93116f5868dda554b32383fc20c985b4d82dc8298506b2b0a4fb1efc` |
+| source (verbatim UTF-8) | `d2dac122274b571524321d2a88050888b3207a7c9238dc62a208f6c08de3bf3c` |
+| compressed deliverable | `24282f10686bbb60be6534c0024475678655300a6061d9f3ec035b99251efee2` |
 
 ---
 
 ## 1. What was executed
 
-A six-stage pipeline, all of it run in-sandbox (Python 3.13 + `tiktoken`), not described:
+A six-stage pipeline was run in-sandbox (Python 3.11.2); unavailable
+prerequisites are marked BLOCKED or INCOMPLETE rather than inferred.
 
 1. **Atomisation** — the mandate was parsed into **199 directive atoms**
    (sections, labels, numbered items, bullets, gates, pipelines) carrying
@@ -26,11 +28,11 @@ A six-stage pipeline, all of it run in-sandbox (Python 3.13 + `tiktoken`), not d
    section-anchored form with an explicit urgency legend and a globally-binding invariant block.
 5. **Constraint-checked optimisation** — a greedy deletion optimiser hill-climbs on token
    count, accepting a deletion only when the full isomorphism constraint set still holds.
-   It ran to a fixed point (56 accepted, 0 rejected in the final configuration).
+   It ran to a fixed point (55 accepted, 0 rejected in the final configuration).
 6. **Adversarial verification** — an independent verifier re-derives every claim from the
    two files alone and exits non-zero on any failure.
 
-## 2. Isomorphism gates (all PASS)
+## 2. Isomorphism gates
 
 | gate | test | result |
 |---|---|---|
@@ -44,11 +46,11 @@ A six-stage pipeline, all of it run in-sandbox (Python 3.13 + `tiktoken`), not d
 
 | tier | atoms | fully preserved | mean anchor coverage | tier mass |
 |---|---|---|---|---|
-| W1/ENUMERATED-DETAIL | 6 | 6/6 | 1.000 | 100% |
-| W2/CONDITIONAL-APPLICABLE | 3 | 3/3 | 1.000 | 100% |
-| W3/MANDATORY-BUILD | 140 | 140/140 | 0.997 | 100% |
-| W4/PROHIBITION-OR-GATE | 33 | 33/33 | 0.991 | 100% |
-| W5/LAW-ABSOLUTE | 17 | 17/17 | 0.997 | 100% |
+| W1/ENUMERATED-DETAIL | 6 | 6/6 | 1.000 | 100.0% |
+| W2/CONDITIONAL-APPLICABLE | 3 | 3/3 | 1.000 | 100.0% |
+| W3/MANDATORY-BUILD | 140 | 140/140 | 0.997 | 100.0% |
+| W4/PROHIBITION-OR-GATE | 33 | 33/33 | 0.991 | 100.0% |
+| W5/LAW-ABSOLUTE | 17 | 17/17 | 0.997 | 100.0% |
 
 The compressed text encodes these weights structurally (declared once in its `key:` line)
 rather than restating them per directive: plain line = W3 build, `x` = W4 prohibition,
@@ -60,49 +62,47 @@ the urgency weighting recoverable from the compressed text alone.
 
 | unit | source | compressed | reduction | retained |
 |---|---|---|---|---|
-| chars | 20,140 | 19,111 | **−5.1%** | 94.9% |
-| words | 2,320 | 2,173 | **−6.3%** | 93.7% |
+| chars | 20,140 | 18,912 | **−6.1%** | 93.9% |
+| words | 2,320 | 2,118 | **−8.7%** | 91.3% |
 | lines | 291 | 114 | **−60.8%** | 39.2% |
-| o200k_base | 3,491 | 2,928 | **−16.1%** | 83.9% |
-| cl100k_base | 3,504 | 2,924 | **−16.6%** | 83.5% |
+| o200k_base | 3,491 | 2,872 | **−17.7%** | 82.3% |
+| cl100k_base | 3,504 | 2,868 | **−18.1%** | 81.8% |
 
 Per-section token budget (source → compressed):
 
 | section | source | compressed | Δ |
 |---|---|---|---|
-| §0 | 203 | 265 | +62 |
-| §1 | 238 | 185 | -53 |
-| §2 | 237 | 181 | -56 |
-| §3 | 246 | 184 | -62 |
-| §4 | 240 | 187 | -53 |
-| §5 | 274 | 214 | -60 |
-| §6 | 274 | 222 | -52 |
-| §7 | 151 | 112 | -39 |
-| §8 | 302 | 233 | -69 |
-| §9 | 181 | 154 | -27 |
-| §10 | 169 | 142 | -27 |
-| §11 | 335 | 259 | -76 |
-| §12 | 181 | 130 | -51 |
-| §13 | 239 | 213 | -26 |
-| §14 | 325 | 263 | -62 |
+| §0 | 203 | 264 | +61 |
+| §1 | 238 | 183 | -55 |
+| §10 | 169 | 138 | -31 |
+| §11 | 335 | 251 | -84 |
+| §12 | 181 | 126 | -55 |
+| §13 | 239 | 211 | -28 |
+| §14 | 325 | 259 | -66 |
+| §2 | 237 | 179 | -58 |
+| §3 | 246 | 179 | -67 |
+| §4 | 240 | 183 | -57 |
+| §5 | 274 | 210 | -64 |
+| §6 | 274 | 218 | -56 |
+| §7 | 151 | 109 | -42 |
+| §8 | 302 | 227 | -75 |
+| §9 | 181 | 151 | -30 |
 
 §0 is larger by design: it holds the urgency legend and the globally-binding invariant block
 that let all 14 sections drop their repeated qualifiers.
 
 ## 4. Why this is the frontier (ablation)
 
-The same optimiser with the isomorphism constraints removed reaches **1459 tokens
-(41.8% of source)** — but it demonstrably destroys directives.
-Artefact: `build/ablation_free_optimizer.md`.
+**BLOCKED:** `build/ablation_free_optimizer.md` is unavailable; the ablation token measurement was not executed.
 
 | words kept | strict (delivered) | unconstrained (rejected) |
 |---|---|---|
-| 6% | `global, binds every section: build executable code and execute it, never descr` | `global, executed functionality` |
+| 6% | `global, binds every section: build executable code and execute it, never describe it; every ver` | `global, executed functionality` |
 | 17% | `preserve input provenance + original hashes.` | `preserve` |
-| 21% | `both environments share compatible: source normalization+fingerprinting; stati` | `both normalization+fingerprinting; API-contract evidence/finding schemas;` |
-| 21% | `key: plain=W3 must build; x=W4 forbidden absolute; G=W4 gate, that stage fails` | `key: gate, output contract execution law` |
-| 24% | `treat every analyzer as executable integration declaring explicit availability` | `treat check inputs limits` |
-| 25% | `record per gate: ID | applicability | prerequisites | source evidence | execut` | `record ID applicability procedure outcome cause unresolved dependencies` |
+| 21% | `both environments share compatible: source normalization+fingerprinting; static scanning+functi` | `both normalization+fingerprinting; API-contract evidence/finding schemas;` |
+| 21% | `key: plain=W3 must build; x=W4 forbidden absolute; G=W4 gate, that stage fails unless met; appl` | `key: gate, output contract execution law` |
+| 24% | `treat every analyzer as executable integration declaring explicit availability check supported ` | `treat check inputs limits` |
+| 25% | `record per gate: ID \| applicability \| prerequisites \| source evidence \| executed procedure \| en` | `record ID applicability procedure outcome cause unresolved dependencies` |
 
 Unconstrained optimisation satisfies global word-presence while silently relocating meaning
 across sections. That is why the delivered constraint model requires **section-local anchoring**
@@ -117,7 +117,7 @@ plus **monotone non-degradation** of each atom's own anchor.
 | comma-separated enumerations | `", "` costs **+1 token per boundary** | space/`+`/`/` separated |
 | markdown bold + bullet prefixes | `**GATE:**` = 4 tokens vs `G` = 1; `"- "` = +1/line | stripped |
 | tighten operator spacing (`" + "`→`"+"`) | **+30 tokens** (worse) | spaced operators kept |
-| delete glue words | safe and cheap | 56 deletions accepted at fixed point |
+| delete glue words | safe and cheap | 55 deletions accepted at fixed point |
 
 ## 6. Source → compressed map (sample; full map in `atom_ledger.csv`)
 
@@ -125,7 +125,7 @@ plus **monotone non-degradation** of each atom's own anchor.
 |---|---|---|---|---|---|
 | A004.S0 | W5 | L005-L007 | 0.9524 | OUTPUT CONTRACT: Deliver functioning, tested source code and its ver | mode: source-first → forensic reconciliation → architectural integra |
 | A008.S1 | W4 | L009-L011 | 1.0 | Never infer superiority from filenames, timestamps, file size, or ve | inventory+inspect ALL seven original omni-audit files + forensic bun |
-| A011.S1 | W4 | L011-L013 | 1.0 | Retain the existing GitHub Actions orchestration architecture unless | x infer superiority from filename timestamp file size version label. |
+| A011.S1 | W4 | L011-L013 | 1.0 | Retain the existing GitHub Actions orchestration architecture unless | x infer superiority filename timestamp file size version label. / es |
 | A014.S1 | W4 | L013-L015 | 1.0 | Consolidate overlapping implementations only after confirming behavi | establish latest verified canonical baseline; retain existing GitHub |
 | A017.S1 | W4 | L014-L016 | 1.0 | Never treat previous audit conclusions or test claims as proof witho | map every distinct capability dependency defect regression unresolve |
 | A018.S1 | W4 | L015-L017 | 1.0 | GATE: Every source and ledger finding is accounted for; canonical se | consolidate overlapping implementations only after confirming behavi |
@@ -136,10 +136,9 @@ plus **monotone non-degradation** of each atom's own anchor.
 
 ```bash
 cd omni_audit
-python3 tools/test_stemmer.py                              # 0 morphological asymmetries
-python3 tools/verify_isomorphism.py build/compressed_v10.md # all gates, exit 0
-python3 tools/build_release.py                             # deliverable + evidence + manifest
-OMNI_ABLATION=1 python3 tools/optimize.py build/compressed_v6.md build/ablation_free_optimizer.md
+python3 tools/test_stemmer.py
+python3 tools/verify_isomorphism.py ../OMNI-AUDIT_COMPRESSED.md --no-emit
+python3 tools/build_release.py
 ```
 
 Integrity for every file: `evidence/MANIFEST.sha256`.

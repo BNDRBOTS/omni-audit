@@ -17,27 +17,79 @@ literally present in the compressed text. No fuzzy/probabilistic matching.
 """
 from __future__ import annotations
 
+import copy
 import hashlib
-import json
+import math
+import os
 import re
+import stat
 import unicodedata
 from dataclasses import dataclass, field, asdict
-from typing import Dict, Iterable, List, Set, Tuple
+from typing import Dict, List, Set, Tuple
+
+try:  # Direct script execution and package imports are both supported.
+    from ._audit_common import AuditInputError, TokenizerUnavailable, load_json, tokenizer_encoder
+except ImportError:  # pragma: no cover - exercised by direct script execution
+    from _audit_common import AuditInputError, TokenizerUnavailable, load_json, tokenizer_encoder
 
 # ----------------------------------------------------------------------------
 # 0. Hashing / IO helpers
 # ----------------------------------------------------------------------------
 
 def sha256_text(text: str) -> str:
+    if not isinstance(text, str):
+        raise TypeError("text must be str")
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
-def sha256_file(path: str) -> str:
-    h = hashlib.sha256()
-    with open(path, "rb") as fh:
-        for chunk in iter(lambda: fh.read(65536), b""):
+def sha256_file(path: str, max_bytes: int | None = None) -> str:
+    """Hash a regular file without following a final symlink.
+
+    ``max_bytes`` is optional for compatibility with existing callers.  Entry
+    points pass a bound so an accidentally huge artifact cannot exhaust memory
+    or disk while being inspected.
+    """
+    if max_bytes is not None and (
+        isinstance(max_bytes, bool) or not isinstance(max_bytes, int) or max_bytes <= 0
+    ):
+        raise ValueError("max_bytes must be a positive integer or None")
+    try:
+        filename = os.fsdecode(os.fspath(path))
+    except TypeError:
+        raise AuditInputError("path must be a string or path-like object") from None
+    if not filename or "\0" in filename:
+        raise AuditInputError("path must be non-empty and contain no NUL")
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(filename, flags)
+    except OSError as exc:
+        raise AuditInputError(f"cannot open input: {type(exc).__name__}") from None
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise AuditInputError("input must be a regular file")
+        if max_bytes is not None and info.st_size > max_bytes:
+            raise AuditInputError("input exceeds the configured size bound")
+        h = hashlib.sha256()
+        total = 0
+        while True:
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                break
+            total += len(chunk)
+            if max_bytes is not None and total > max_bytes:
+                raise AuditInputError("input exceeds the configured size bound")
             h.update(chunk)
-    return h.hexdigest()
+        return h.hexdigest()
+    except AuditInputError:
+        raise
+    except OSError as exc:
+        raise AuditInputError(f"cannot read input: {type(exc).__name__}") from None
+    finally:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
 
 
 # ----------------------------------------------------------------------------
@@ -78,7 +130,9 @@ IRREGULAR: Dict[str, str] = {
     "chosen": "choose", "chose": "choose",
 }
 
-_WORD_RE = re.compile(r"[A-Za-z][A-Za-z0-9+/_.\-]*|\d+")
+# Unicode-aware word tokens are required for lossless input handling.  The
+# ASCII corpus produces the same tokens as the original expression.
+_WORD_RE = re.compile(r"[^\W\d_][\w+/_.\-]*|\d+", re.UNICODE)
 
 
 def _strip_edges(tok: str) -> str:
@@ -92,7 +146,11 @@ def stem(word: str) -> str:
     one key (executed/execute -> execut), while distinct lemmas stay apart.
     Verified by tools/test_stemmer.py against the full corpus vocabulary.
     """
-    w = unicodedata.normalize("NFKD", word).lower()
+    if not isinstance(word, str):
+        raise TypeError("word must be str")
+    # Match the NFKC normalization used by tokens(); NFKD here would leave
+    # combining marks in stem keys and make equivalent input forms unstable.
+    w = unicodedata.normalize("NFKC", word).lower()
     w = _strip_edges(w)
     if not w:
         return ""
@@ -125,16 +183,27 @@ def stem(word: str) -> str:
 
 
 def tokens(text: str) -> List[str]:
-    return [t for t in (_strip_edges(m.group(0)) for m in _WORD_RE.finditer(text)) if t]
+    if not isinstance(text, str):
+        raise TypeError("text must be str")
+    # NFKC composes common accented input and normalizes full-width characters
+    # without changing the ASCII corpus.
+    normalized = unicodedata.normalize("NFKC", text)
+    return [t for t in (_strip_edges(m.group(0)) for m in _WORD_RE.finditer(normalized)) if t]
 
 
 STEMMED_STOPWORDS: Set[str] = set()
 
 
 def _init_stopwords() -> None:
-    STEMMED_STOPWORDS.update(STOPWORDS)
-    for w in list(STOPWORDS):
-        STEMMED_STOPWORDS.add(stem(w))
+    global STEMMED_STOPWORDS
+    if STEMMED_STOPWORDS:
+        return
+    initialized = set(STOPWORDS)
+    for word in STOPWORDS:
+        initialized.add(stem(word))
+    # Publish one complete immutable-by-convention set; never expose a
+    # partially initialized set to another thread.
+    STEMMED_STOPWORDS = initialized
 
 
 def content_stems(text: str) -> List[str]:
@@ -150,16 +219,49 @@ def content_stems(text: str) -> List[str]:
         if len(s) == 1 and not s.isdigit():
             continue
         out.append(s)
-        # hyphen/slash compounds also contribute their parts
-        for part in re.split(r"[-/+_.]", s):
-            p = stem(part)
-            if p and p not in STEMMED_STOPWORDS and (len(p) > 1 or p.isdigit()):
-                out.append(p)
+        # Hyphen/slash compounds also contribute their parts.  A simple token
+        # is already in ``out``; appending it again would double its multiset
+        # count in the optimizer.
+        parts = re.split(r"[-/+_.]", s)
+        if len(parts) > 1:
+            for part in parts:
+                p = stem(part)
+                if p and p not in STEMMED_STOPWORDS and (len(p) > 1 or p.isdigit()):
+                    out.append(p)
     return out
 
 
 def stem_set(text: str) -> Set[str]:
     return set(content_stems(text))
+
+
+_NUMERAL_RE = re.compile(r"(?<!\w)\d+(?:\.\d+)?(?!\w)", re.UNICODE)
+
+
+def find_literal(text: str, literal: str, start: int = 0):
+    """Find a literal without accepting a match inside a larger word.
+
+    The returned match retains the original offsets so ordered pipelines can
+    advance past the complete preceding segment rather than reusing it.
+    """
+    if not isinstance(text, str) or not isinstance(literal, str):
+        raise TypeError("text and literal must be strings")
+    if not literal:
+        raise ValueError("literal must be non-empty")
+    if isinstance(start, bool) or not isinstance(start, int) or start < 0:
+        raise ValueError("start must be a non-negative integer")
+    # Required literals are verbatim contract tokens, not case-insensitive
+    # prose matches (for example, status PASS must not be discharged by the
+    # ordinary word "pass").
+    pattern = re.compile(r"(?<!\w)" + re.escape(literal) + r"(?!\w)")
+    return pattern.search(text, start)
+
+
+def numerals(text: str) -> list[str]:
+    """Return the distinct decimal numerals requiring verbatim preservation."""
+    if not isinstance(text, str):
+        raise TypeError("text must be str")
+    return sorted(set(_NUMERAL_RE.findall(text)))
 
 
 # ----------------------------------------------------------------------------
@@ -226,6 +328,10 @@ W2_CUES = [
 
 
 def classify_weight(text: str, inherited: int = 0) -> Tuple[int, List[str]]:
+    if not isinstance(text, str):
+        raise TypeError("text must be str")
+    if isinstance(inherited, bool) or not isinstance(inherited, int) or not 0 <= inherited <= 5:
+        raise ValueError("inherited weight must be an integer from 0 through 5")
     low = " " + text.lower().strip() + " "
     cues: List[str] = []
     w = 0
@@ -255,6 +361,8 @@ def classify_weight(text: str, inherited: int = 0) -> Tuple[int, List[str]]:
 
 
 def atomize(src: str) -> List[Atom]:
+    if not isinstance(src, str):
+        raise TypeError("src must be str")
     atoms: List[Atom] = []
     section, title = "0", "PREAMBLE"
     lead_weight = 0
@@ -288,7 +396,10 @@ def atomize(src: str) -> List[Atom]:
             kind = "label"
         elif BULLET_RE.match(stripped):
             kind = "bullet"
-            text = BULLET_RE.match(stripped).group(1).replace("**", "").strip()
+            bullet = BULLET_RE.match(stripped)
+            if bullet is None:  # pragma: no cover - guarded by the condition
+                raise AuditInputError("invalid bullet atom")
+            text = bullet.group(1).replace("**", "").strip()
         elif NUMITEM_RE.match(plain):
             kind = "numitem"
             text = plain
@@ -340,10 +451,22 @@ LEXICON: Dict[str, List[str]] = {}
 
 
 def load_lexicon(path: str) -> Dict[str, List[str]]:
+    """Load and validate the explicit equivalence schema before changing state."""
     global LEXICON
-    with open(path, "r", encoding="utf-8") as fh:
-        LEXICON = json.load(fh)
-    return LEXICON
+    data = load_json(path)
+    if not isinstance(data, dict):
+        raise AuditInputError("lexicon must be a JSON object")
+    for token, targets in data.items():
+        if not isinstance(token, str) or not token:
+            raise AuditInputError("lexicon keys must be non-empty strings")
+        if not isinstance(targets, list) or not all(
+            isinstance(target, str) and bool(target) for target in targets
+        ):
+            raise AuditInputError("lexicon values must be arrays of non-empty strings")
+    # Copy both the mapping and its nested lists.  A caller must not be able
+    # to contaminate the last-known-good global lexicon through a returned value.
+    LEXICON = {token: list(targets) for token, targets in data.items()}
+    return copy.deepcopy(LEXICON)
 
 
 # ----------------------------------------------------------------------------
@@ -367,14 +490,27 @@ class CoverageReport:
 
 def expand_with_lexicon(comp_stems: Set[str], lexicon: Dict[str, List[str]]) -> Tuple[Set[str], Dict[str, str]]:
     """Return (expanded stem set, discharge provenance map)."""
+    if not isinstance(comp_stems, set) or not isinstance(lexicon, dict):
+        raise TypeError("comp_stems must be a set and lexicon must be an object")
     expanded = set(comp_stems)
     provenance: Dict[str, str] = {}
     for token, targets in lexicon.items():
+        if not isinstance(token, str):
+            raise ValueError("invalid lexicon equivalence")
+        # Metadata is not an equivalence rule.
+        if token.startswith("_"):
+            continue
+        if not isinstance(targets, list) or not all(
+            isinstance(target, str) and bool(target) for target in targets
+        ):
+            raise ValueError("invalid lexicon equivalence")
         tstem = stem(token)
         present = tstem in comp_stems or token.lower() in comp_stems
         if present:
             for tgt in targets:
                 ts = stem(tgt)
+                if not ts:
+                    raise ValueError("lexicon target has no content stem")
                 if ts not in comp_stems:
                     provenance[ts] = token
                 expanded.add(ts)
@@ -386,8 +522,50 @@ def verify(atoms: List[Atom], compressed: str, lexicon: Dict[str, List[str]],
            global_line_ids: Set[str] | None = None,
            min_local_core: float = 0.50, window: int = 3,
            line_sections: List[str] | None = None) -> CoverageReport:
+    if not isinstance(compressed, str):
+        raise TypeError("compressed must be str")
+    if not isinstance(atoms, list) or not isinstance(comp_lines, list):
+        raise TypeError("atoms and comp_lines must be lists")
+    if line_sections is not None and (
+        len(line_sections) != len(comp_lines)
+        or not all(isinstance(section, str) for section in line_sections)
+    ):
+        raise ValueError("line_sections must align with comp_lines and contain strings")
+    if isinstance(window, bool) or not isinstance(window, int) or window <= 0:
+        raise ValueError("window must be a positive integer")
+    for name, value in (("min_atom_cov", min_atom_cov), ("min_local_core", min_local_core)):
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or not 0 <= value <= 1:
+            raise ValueError(f"{name} must be a finite number from 0 through 1")
+    line_ids = set()
+    for lid, text in comp_lines:
+        if not isinstance(lid, str) or not isinstance(text, str) or not lid:
+            raise ValueError("comp_lines entries must be non-empty (id, text) string pairs")
+        if lid in line_ids:
+            raise ValueError("duplicate compressed line identifier")
+        line_ids.add(lid)
+    if global_line_ids is not None:
+        if not isinstance(global_line_ids, (set, list, tuple)) or not all(
+            isinstance(lid, str) for lid in global_line_ids
+        ):
+            raise ValueError("global_line_ids must be a collection of strings")
+        global_line_ids = set(global_line_ids)
+    atom_ids = set()
+    for atom in atoms:
+        if not isinstance(atom, Atom):
+            raise TypeError("atoms must contain Atom instances")
+        if not isinstance(atom.aid, str) or not atom.aid or atom.aid in atom_ids:
+            raise ValueError("atom identifiers must be non-empty and unique")
+        if not isinstance(atom.section, str) or not isinstance(atom.stems, (list, tuple, set)):
+            raise ValueError("atom section and stems have invalid types")
+        if not all(isinstance(item, str) and item for item in atom.stems):
+            raise ValueError("atom stems must be non-empty strings")
+        if isinstance(atom.weight, bool) or atom.weight not in WEIGHT_LABELS:
+            raise ValueError("atom weight is outside W1..W5")
+        atom_ids.add(atom.aid)
+    # Verification is a pure query with respect to caller-owned atoms.
+    atoms = copy.deepcopy(atoms)
     comp_stems = stem_set(compressed)
-    expanded, prov = expand_with_lexicon(comp_stems, lexicon)
+    expanded, _ = expand_with_lexicon(comp_stems, lexicon)
 
     src_stems: Set[str] = set()
     for a in atoms:
@@ -412,6 +590,19 @@ def verify(atoms: List[Atom], compressed: str, lexicon: Dict[str, List[str]],
     for a in atoms:
         s = set(a.stems)
         if not s:
+            # An atom with no extractable content is still an atom.  Silently
+            # dropping it would let a directive disappear without a failed V2
+            # gate or a missing ledger row.
+            row = {
+                "atom_id": a.aid, "section": a.section, "kind": a.kind,
+                "weight": a.weight, "weight_label": a.weight_label,
+                "coverage": 0.0, "local_core": 0.0, "global_only": 0.0,
+                "hoisted": False, "doc_coverage": 0.0, "anchors": [],
+                "missing_global": [], "text": a.text,
+            }
+            rows.append(row)
+            weak.append(row)
+            covs.append(0.0)
             continue
         glob_cov = len(s & expanded) / len(s)
         g_only = len(s & global_stems) / len(s)
@@ -458,13 +649,13 @@ def verify(atoms: List[Atom], compressed: str, lexicon: Dict[str, List[str]],
             weak.append(row)
 
     mass: Dict[str, float] = {}
+    weak_row_ids = {id(row) for row in weak}
     for w in range(1, 6):
         tier = [r for r in rows if r["weight"] == w]
         if tier:
-            th = 0.85 if w >= 4 else min_atom_cov
-            okc = sum(1 for r in tier
-                      if r["coverage"] >= th and (r["local_core"] >= min_local_core or r["hoisted"])
-                      and not r["missing_global"])
+            # Use the unrounded acceptance decision, not a rounded display
+            # value, at the W3/W4 threshold boundary.
+            okc = sum(1 for row in tier if id(row) not in weak_row_ids)
             mass[WEIGHT_LABELS[w]] = round(okc / len(tier), 4)
     return CoverageReport(
         source_stems=len(src_stems), compressed_stems=len(comp_stems),
@@ -480,25 +671,70 @@ def verify(atoms: List[Atom], compressed: str, lexicon: Dict[str, List[str]],
 # 5. Metrics
 # ----------------------------------------------------------------------------
 
-def token_counts(text: str) -> Dict[str, int]:
-    out = {"chars": len(text), "words": len(text.split()), "lines": len(text.splitlines())}
-    try:
-        import tiktoken
-        for name in ("o200k_base", "cl100k_base"):
-            out[name] = len(tiktoken.get_encoding(name).encode(text))
-    except Exception as exc:  # pragma: no cover
-        out["tiktoken_error"] = str(exc)
+def token_counts(text: str, *, allow_network: bool = False, encoders=None) -> Dict[str, object]:
+    """Measure text without implicit network access or fabricated metrics.
+
+    ``encoders`` is an explicit dependency-injection hook for isolated tests.
+    Missing optional BPE data is reported through ``tiktoken_error`` and the
+    affected numeric entries are omitted, rather than replaced by approximate
+    values that could be mistaken for tiktoken measurements.
+    """
+    if not isinstance(text, str):
+        raise TypeError("text must be str")
+    if encoders is not None and not isinstance(encoders, dict):
+        raise TypeError("encoders must be a mapping")
+    out: Dict[str, object] = {
+        "chars": len(text), "words": len(text.split()), "lines": len(text.splitlines())
+    }
+    errors: Dict[str, str] = {}
+    for name in ("o200k_base", "cl100k_base"):
+        try:
+            if encoders is not None:
+                if name not in encoders:
+                    raise TokenizerUnavailable(f"{name} encoder was not supplied")
+                encoder = encoders[name]
+            else:
+                encoder = tokenizer_encoder(name, allow_network=allow_network)
+            out[name] = len(encoder.encode(text))
+        except TokenizerUnavailable as exc:
+            errors[name] = str(exc)
+        except Exception as exc:  # noqa: BLE001 - isolate optional encoder failures
+            # Do not copy third-party exception text into evidence: it can
+            # contain URLs, paths, credentials, or other untrusted input.
+            errors[name] = type(exc).__name__
+    if errors:
+        out["tokenizer_status"] = "INCOMPLETE"
+        out["tiktoken_error"] = errors
+    else:
+        out["tokenizer_status"] = "PASS"
     return out
 
 
-def ratio_block(src: str, comp: str) -> Dict[str, object]:
-    s, c = token_counts(src), token_counts(comp)
-    r = {}
-    for k in s:
-        if isinstance(s[k], int) and isinstance(c.get(k), int) and s[k]:
-            r[k] = {"source": s[k], "compressed": c[k],
-                    "retained_pct": round(100 * c[k] / s[k], 2),
-                    "reduction_pct": round(100 * (1 - c[k] / s[k]), 2)}
+def ratio_block(src: str, comp: str, *, allow_network: bool = False, encoders=None) -> Dict[str, object]:
+    s = token_counts(src, allow_network=allow_network, encoders=encoders)
+    c = token_counts(comp, allow_network=allow_network, encoders=encoders)
+    r: Dict[str, object] = {}
+    for k in ("chars", "words", "lines", "o200k_base", "cl100k_base"):
+        source_value = s.get(k)
+        compressed_value = c.get(k)
+        if (
+            isinstance(source_value, int) and not isinstance(source_value, bool)
+            and isinstance(compressed_value, int) and not isinstance(compressed_value, bool)
+            and source_value
+        ):
+            r[k] = {"source": source_value, "compressed": compressed_value,
+                    "retained_pct": round(100 * compressed_value / source_value, 2),
+                    "reduction_pct": round(100 * (1 - compressed_value / source_value), 2)}
+    zero_source = [key for key in ("chars", "words", "lines", "o200k_base", "cl100k_base") if s.get(key) == 0]
+    if zero_source:
+        r["zero_source_metrics"] = zero_source
+    if s.get("tokenizer_status") != "PASS" or c.get("tokenizer_status") != "PASS":
+        r["tokenizer_status"] = "INCOMPLETE"
+        r["tokenizer_errors"] = {
+            "source": s.get("tiktoken_error", {}),
+            "compressed": c.get("tiktoken_error", {}),
+        }
+    # A complete measurement retains the original numeric-only schema.
     return r
 
 

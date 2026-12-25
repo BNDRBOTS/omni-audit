@@ -1,7 +1,7 @@
 {
  "deliverable": "OMNI-AUDIT_COMPRESSED.md",
  "source_sha256": "d2dac122274b571524321d2a88050888b3207a7c9238dc62a208f6c08de3bf3c",
- "compressed_sha256": "f623f13e93116f5868dda554b32383fc20c985b4d82dc8298506b2b0a4fb1efc",
+ "compressed_sha256": "24282f10686bbb60be6534c0024475678655300a6061d9f3ec035b99251efee2",
  "V1_stem_coverage": {
   "source_stems": 777,
   "covered": 777,
@@ -54,25 +54,30 @@
   "status": "PASS"
  },
  "V4_literals_pipelines": {
-  "status": "PASS"
+  "status": "PASS",
+  "missing": [],
+  "missing_numerals": [],
+  "broken_pipelines": []
  },
  "V5_structure": {
   "sections": 14,
   "gates": 11,
-  "status": "PASS"
+  "status": "PASS",
+  "duplicate_sections": [],
+  "section_order_valid": true
  },
  "metrics": {
   "chars": {
    "source": 20140,
-   "compressed": 19111,
-   "retained_pct": 94.89,
-   "reduction_pct": 5.11
+   "compressed": 18912,
+   "retained_pct": 93.9,
+   "reduction_pct": 6.1
   },
   "words": {
    "source": 2320,
-   "compressed": 2173,
-   "retained_pct": 93.66,
-   "reduction_pct": 6.34
+   "compressed": 2118,
+   "retained_pct": 91.29,
+   "reduction_pct": 8.71
   },
   "lines": {
    "source": 291,
@@ -82,15 +87,15 @@
   },
   "o200k_base": {
    "source": 3491,
-   "compressed": 2928,
-   "retained_pct": 83.87,
-   "reduction_pct": 16.13
+   "compressed": 2872,
+   "retained_pct": 82.27,
+   "reduction_pct": 17.73
   },
   "cl100k_base": {
    "source": 3504,
-   "compressed": 2924,
-   "retained_pct": 83.45,
-   "reduction_pct": 16.55
+   "compressed": 2868,
+   "retained_pct": 81.85,
+   "reduction_pct": 18.15
   }
  },
  "per_section_tokens": {
@@ -112,23 +117,28 @@
    "14": 325
   },
   "compressed": {
-   "0": 265,
-   "1": 185,
-   "2": 181,
-   "3": 184,
-   "4": 187,
-   "5": 214,
-   "6": 222,
-   "7": 112,
-   "8": 233,
-   "9": 154,
-   "10": 142,
-   "11": 259,
-   "12": 130,
-   "13": 213,
-   "14": 263
+   "0": 264,
+   "1": 183,
+   "2": 179,
+   "3": 179,
+   "4": 183,
+   "5": 210,
+   "6": 218,
+   "7": 109,
+   "8": 227,
+   "9": 151,
+   "10": 138,
+   "11": 251,
+   "12": 126,
+   "13": 211,
+   "14": 259
   }
  },
  "independent_verifier_exit_code": 0,
- "OVERALL": "PASS"
+ "independent_verifier_status": "PASS",
+ "independent_verifier_error": null,
+ "COMPLETENESS": "COMPLETE",
+ "published": true,
+ "OVERALL": "PASS",
+ "report_status": "PASS"
 }
