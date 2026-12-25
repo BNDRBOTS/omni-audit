@@ -16,17 +16,34 @@ Runs repeated passes until a fixed point (no accepted move in a full pass).
 Every accepted and rejected move is logged for audit.
 """
 from __future__ import annotations
-import json, os, re, sys, time
+import argparse
+import copy
+import os, re, sys
 from collections import Counter, defaultdict
-from typing import Dict, List, Set, Tuple
+from typing import Any, Dict, List, Set, Tuple
 
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from forensic_core import (atomize, stem, stem_set, tokens, content_stems,
-                            STEMMED_STOPWORDS, _init_stopwords, expand_with_lexicon)
-import tiktoken
+try:  # Support direct execution and package imports.
+    from .forensic_core import (atomize, stem_set, content_stems,
+                                _init_stopwords, expand_with_lexicon, find_literal, numerals)
+    from ._audit_common import (
+        AuditInputError, MAX_FILE_BYTES, TokenizerUnavailable, ensure_within, json_bytes, load_json,
+        paths_refer_to_same_file, read_text, redact_secrets, redact_structure, tokenizer_encoder,
+        write_files_atomic,
+    )
+except ImportError:  # pragma: no cover - direct script execution
+    from forensic_core import (atomize, stem_set, content_stems,
+                               _init_stopwords, expand_with_lexicon, find_literal, numerals)
+    from _audit_common import (
+        AuditInputError, MAX_FILE_BYTES, TokenizerUnavailable, ensure_within, json_bytes, load_json,
+        paths_refer_to_same_file, read_text, redact_secrets, redact_structure, tokenizer_encoder,
+        write_files_atomic,
+    )
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-ENC = tiktoken.get_encoding("o200k_base")
+HOME = os.path.dirname(ROOT)
+# Kept as a compatibility hook for callers that inject an encoder.  It is never
+# initialized by importing this module, so import has no network side effect.
+ENC = None
 
 # ---------------------------------------------------------------- protections
 OPERATOR_CHARS = set("+→|↔—/=§·•")
@@ -37,7 +54,7 @@ POLARITY = {
 
     "not", "no", "never", "without", "unless", "only", "cannot", "can", "must",
     "before", "after", "outside", "beyond", "non", "nothing", "none", "any",
-    "all", "every", "each", "both", "and", "or", "if", "else", "otherwise",
+    "all", "every", "each", "both", "and", "or", "if", "else",
     "instead", "rather", "than", "versus", "vs", "except", "but", "while",
     "independent", "independently", "separate", "separately", "same", "one",
     "single", "merely", "silently", "explicitly", "explicit", "implicit",
@@ -81,6 +98,8 @@ class Doc:
     """Mutable token-level view of the compressed document."""
 
     def __init__(self, text: str):
+        if not isinstance(text, str):
+            raise TypeError("text must be str")
         self.lines: List[List[str]] = []
         for raw in text.split("\n"):
             self.lines.append(TOKEN_RE.findall(raw) if raw.strip() else [])
@@ -118,7 +137,11 @@ class Checker:
     """
 
     def __init__(self, src_path: str, lexicon: Dict[str, List[str]], doc: "Doc", n_global: int):
-        self.atoms = atomize(open(src_path, encoding="utf-8").read())
+        if isinstance(n_global, bool) or not isinstance(n_global, int) or not 0 <= n_global <= len(doc.lines):
+            raise ValueError("n_global is outside the document")
+        source_text = read_text(src_path, max_bytes=MAX_FILE_BYTES)
+        self.atoms = atomize(source_text)
+        self.required_numerals = numerals(source_text)
         self.lex = lexicon
         self.atom_stems = [set(a.stems) for a in self.atoms]
         self.weights = [a.weight for a in self.atoms]
@@ -167,6 +190,7 @@ class Checker:
         for s in self.lstems:
             for x in s:
                 self.doc_count[x] += 1
+        self.sections = self._sections()
 
     def _sections(self) -> List[str]:
         secs, cur = [], "0"
@@ -233,10 +257,10 @@ class Checker:
         self.base_counts: List[Counter] = []
         for k, s_ in enumerate(self.atom_stems):
             i0, i1 = self.anchor[k]
-            acc = Counter()
+            counts: Counter[str] = Counter()
             for i in range(i0, min(i1 + 1, len(self.lcounts))):
-                acc += self.lcounts[i]
-            self.base_counts.append(Counter({x: acc[x] for x in s_ if acc[x] > 0}))
+                counts += self.lcounts[i]
+            self.base_counts.append(Counter({x: counts[x] for x in s_ if counts[x] > 0}))
 
     def anchor_cov(self, k: int) -> Tuple[float, float]:
         s = self.atom_stems[k]
@@ -251,6 +275,8 @@ class Checker:
         return tot, core
 
     def atom_ok(self, k: int, window=1) -> bool:
+        if not self.atom_stems[k]:
+            return False
         if os.environ.get("OMNI_ABLATION") == "1":
             return self.atom_ok_free(k, window=3)
         """Monotone rule: the multiset of this atom's stems present at its own
@@ -262,7 +288,7 @@ class Checker:
             eps = 1e-9
             return (tot >= self.base_cov[k] - eps) and (core >= self.base_core[k] - eps)
         i0, i1 = self.anchor[k]
-        acc = Counter()
+        acc: Counter[str] = Counter()
         for i in range(i0, min(i1 + 1, len(self.lcounts))):
             acc += self.lcounts[i]
         for x, n in base.items():
@@ -292,9 +318,41 @@ class Checker:
         return False
 
     def all_atoms_ok(self) -> bool:
-        return all(self.atom_ok(k) for k in range(len(self.atoms)))
+        return bool(self.atoms) and all(self.atom_ok(k) for k in range(len(self.atoms)))
+
+    _STATE_FIELDS = (
+        "rendered", "lstems_all", "lcounts_all", "idx", "lstems", "lcounts",
+        "gstems", "doc_count", "sections", "anchor", "base_cov", "base_core",
+        "anchor_mode", "base_counts",
+    )
+
+    def _snapshot(self):
+        return (
+            [list(line) for line in self.doc.lines],
+            list(self.doc.raw_blank),
+            {name: copy.deepcopy(getattr(self, name)) for name in self._STATE_FIELDS},
+        )
+
+    def _restore(self, snapshot) -> None:
+        lines, raw_blank, state = snapshot
+        self.doc.lines = lines
+        self.doc.raw_blank = raw_blank
+        for name, value in state.items():
+            setattr(self, name, value)
 
     def try_delete(self, i: int, j: int) -> bool:
+        """Transactional deletion: every rejection/exception restores exact state."""
+        snapshot = self._snapshot()
+        try:
+            accepted = self._try_delete_unchecked(i, j)
+        except BaseException:
+            self._restore(snapshot)
+            raise
+        if not accepted:
+            self._restore(snapshot)
+        return accepted
+
+    def _try_delete_unchecked(self, i: int, j: int) -> bool:
         """Attempt deletion of token j on line i; returns True if accepted."""
         d = self.doc
         saved = d.lines[i][j]
@@ -307,8 +365,13 @@ class Checker:
         count_changed = (new_counts != old_counts)
         removed = old_stems - new_stems
         blankness_changed = bool(new_line) != bool(self.rendered[i])
+        # Anchor indices refer to nonblank lines.  Refuse a deletion that would
+        # remove a line instead of leaving stale anchors behind.
+        if blankness_changed:
+            d.lines[i][j] = saved
+            return False
 
-        if not removed and not blankness_changed and not count_changed:
+        if new_stems == old_stems and not blankness_changed and not count_changed:
             if self.literals_ok():
                 self.rendered[i] = new_line
                 return True
@@ -329,6 +392,8 @@ class Checker:
             self.lcounts[k] = new_counts
             for x in removed:
                 self.doc_count[x] -= 1
+            for x in new_stems - old_stems:
+                self.doc_count[x] += 1
             if i < self.n_global:
                 self.gstems = set()
                 for ii in self.idx:
@@ -341,7 +406,7 @@ class Checker:
                 ok = False
                 break
         if ok:
-            affected = set()
+            affected: Set[int] = set()
             for x in set(old_counts) - set(new_counts) | {y for y in old_counts if new_counts[y] < old_counts[y]}:
                 affected.update(self.index.get(x, ()))
             for x in removed:
@@ -381,35 +446,58 @@ class Checker:
         for s in self.lstems:
             for x in s:
                 self.doc_count[x] += 1
+        self.sections = self._sections()
 
     def literals_ok(self) -> bool:
         txt = self.doc.render()
-        low = txt.lower()
-        for lit in REQUIRED_LITERAL_PHRASES:
-            if lit.lower() not in low:
+        for lit in REQUIRED_LITERAL_PHRASES + HARD_LITERALS:
+            if find_literal(txt, lit) is None:
                 return False
-        for lit in HARD_LITERALS:
-            if lit.lower() not in low:
+        for value in self.required_numerals:
+            if find_literal(txt, value) is None:
                 return False
         for pipe in PIPELINES:
-            pos = -1
+            position = 0
             for seg in pipe:
-                i = low.find(seg.lower(), pos + 1)
-                if i < 0:
+                match = find_literal(txt, seg, position)
+                if match is None:
                     return False
-                pos = i
-        if len(re.findall(r"^§\d+ ", txt, re.M)) < 14:
+                position = match.end()
+        section_numbers = [
+            int(match.group(1))
+            for match in re.finditer(r"^§(\d+)(?:\s|$)", txt, re.M)
+        ]
+        if section_numbers != list(range(1, 15)):
             return False
-        if len(re.findall(r"^G ", txt, re.M)) < 11:
+        if len(re.findall(r"^G(?:\s|:)", txt, re.M)) != 11:
             return False
         return True
 
 
-def token_count(text: str) -> int:
-    return len(ENC.encode(text))
+def _resolve_encoder(encoders=None, allow_network: bool = False):
+    if encoders is not None:
+        if not isinstance(encoders, dict):
+            raise TypeError("encoders must be a mapping")
+        encoder = encoders.get("o200k_base")
+        if encoder is None:
+            raise TokenizerUnavailable("o200k_base encoder was not supplied")
+        return encoder
+    if ENC is not None:
+        return ENC
+    return tokenizer_encoder("o200k_base", allow_network=allow_network)
+
+
+def token_count(text: str, encoder=None) -> int:
+    if not isinstance(text, str):
+        raise TypeError("text must be str")
+    if encoder is None:
+        encoder = ENC if ENC is not None else _resolve_encoder()
+    return len(encoder.encode(text))
 
 
 def protected(tok: str, line_text: str) -> bool:
+    if not isinstance(tok, str) or not isinstance(line_text, str):
+        raise TypeError("tok and line_text must be str")
     raw = tok.strip()
     if os.environ.get("OMNI_ABLATION") == "1":
         return not raw
@@ -443,69 +531,164 @@ def protected(tok: str, line_text: str) -> bool:
     # W5 behavioural laws must read exactly; they are the response contract.
     if line_text.startswith("execution law:") or line_text.startswith("response law:"):
         return True
-    if re.match(r"^§\d+", line_text) and line_text.index(" ") > len(line_text) - 1:
+    if re.match(r"^§\d+(?:\s|$)", line_text):
         return True
     return False
 
 
-def optimize(comp_path: str, out_path: str, max_passes: int = 8):
-    _init_stopwords()
-    lexpath = os.path.join(ROOT, "tools", "lexicon.json")
-    lex = {k: v for k, v in json.load(open(lexpath)).items() if not k.startswith("_")}
+def optimize(comp_path: str, out_path: str, max_passes: int = 8, *,
+             encoders=None, allow_network: bool = False, log_path: str | None = None,
+             output_root: str | None = None):
+    if isinstance(max_passes, bool) or not isinstance(max_passes, int) or not 0 <= max_passes <= 64:
+        raise ValueError("max_passes must be an integer from 0 through 64")
+    comp_path = os.path.abspath(os.fspath(comp_path))
+    out_path = os.path.abspath(os.fspath(out_path))
+    if output_root is not None:
+        out_path = ensure_within(out_path, output_root)
+    if paths_refer_to_same_file(comp_path, out_path):
+        raise AuditInputError("input and output must be different files")
 
-    text = open(comp_path, encoding="utf-8").read()
+    source_path = os.path.join(ROOT, "source", "SOURCE_VERBATIM.md")
+    lexpath = os.path.join(ROOT, "tools", "lexicon.json")
+    optimizer_log = os.path.join(ROOT, "evidence", "optimizer_log.json")
+    protected_files = {
+        os.path.abspath(path) for path in (
+            comp_path, source_path, lexpath,
+            os.path.join(HOME, "README.md"),
+            os.path.join(HOME, "OMNI-AUDIT_COMPRESSED.md"),
+            os.path.join(ROOT, "build", "compressed_v3.md"),
+            os.path.join(ROOT, "build", "compressed_v10.md"),
+        )
+    }
+    protected_dirs = tuple(
+        os.path.abspath(path) for path in (
+            os.path.join(ROOT, "source"), os.path.join(ROOT, "tools"),
+            os.path.join(ROOT, "evidence"),
+        )
+    )
+
+    def check_output(path, *, allow_optimizer_log: bool = False) -> None:
+        filename = os.path.abspath(path)
+        is_designated_log = allow_optimizer_log and filename == os.path.abspath(optimizer_log)
+        if not is_designated_log and paths_refer_to_same_file(filename, optimizer_log):
+            raise AuditInputError("output aliases the optimizer log")
+        if any(paths_refer_to_same_file(filename, protected) for protected in protected_files):
+            raise AuditInputError("output aliases a protected input or document")
+        for directory in protected_dirs:
+            try:
+                inside = os.path.commonpath((filename, directory)) == directory
+            except ValueError:
+                inside = False
+            if inside and not is_designated_log:
+                raise AuditInputError("output is inside a protected input directory")
+
+    check_output(out_path)
+    encoder = _resolve_encoder(encoders, allow_network)
+    _init_stopwords()
+    lex_data = load_json(lexpath)
+    if not isinstance(lex_data, dict):
+        raise AuditInputError("lexicon must be a JSON object")
+    lex = {k: v for k, v in lex_data.items() if not k.startswith("_")}
+
+    text = read_text(comp_path, max_bytes=MAX_FILE_BYTES)
     doc = Doc(text)
-    rendered = [("".join(t)).strip() for t in doc.lines]
-    n_global = next(i for i, r in enumerate(rendered) if r.startswith("\u00a71 "))
+    rendered = [("".join(token)).strip() for token in doc.lines]
+    try:
+        n_global = next(
+            i for i, line in enumerate(rendered) if re.match(r"^§1(?:\s|$)", line)
+        )
+    except StopIteration:
+        raise AuditInputError("compressed input has no §1 section anchor") from None
     chk = Checker(os.path.join(ROOT, "source", "SOURCE_VERBATIM.md"), lex, doc, n_global)
 
     missing = chk.required - set().union(*chk.lstems) if chk.lstems else chk.required
     if missing or not chk.all_atoms_ok() or not chk.literals_ok():
-        print("!! baseline violates constraints; refusing to optimize. missing:", sorted(missing)[:20])
+        print(
+            "!! baseline violates constraints; refusing to optimize. missing:",
+            redact_secrets(sorted(missing)[:20]),
+        )
         return None
 
-    log = {"accepted": [], "rejected": [], "passes": []}
-    start_tokens = token_count(doc.render())
-    for p in range(max_passes):
-        t0 = time.time()
+    log: Dict[str, Any] = {"accepted": [], "rejected": [], "passes": []}
+    start_tokens = token_count(doc.render(), encoder)
+    for pass_number in range(max_passes):
         accepted = 0
         positions = doc.word_positions()
-        positions.sort(key=lambda x: -len(ENC.encode(" " + x[2])))
-        for (i, j, tok) in positions:
-            if j >= len(doc.lines[i]) or doc.lines[i][j] != tok:
+        positions.sort(key=lambda item: -token_count(" " + item[2], encoder))
+        for (i, j, token) in positions:
+            if j >= len(doc.lines[i]) or doc.lines[i][j] != token:
                 continue
-            # never delete the leading word of a line (clause head)
-            if not any(t.strip() for t in doc.lines[i][:j]):
+            # Never delete the leading word of a line (clause head).
+            if not any(part.strip() for part in doc.lines[i][:j]):
                 continue
             line_text = "".join(doc.lines[i]).strip()
-            if protected(tok, line_text):
+            if protected(token, line_text):
                 continue
             if chk.try_delete(i, j):
                 accepted += 1
-                log["accepted"].append({"pass": p, "line": i + 1, "token": tok})
+                log["accepted"].append({"pass": pass_number, "line": i + 1, "token": token})
             else:
-                log["rejected"].append({"pass": p, "line": i + 1, "token": tok})
-        cur = token_count(doc.render())
-        log["passes"].append({"pass": p, "accepted": accepted, "tokens": cur,
-                              "seconds": round(time.time() - t0, 1)})
-        print(f"  pass {p}: accepted={accepted} tokens={cur} ({time.time()-t0:.1f}s)", flush=True)
+                log["rejected"].append({"pass": pass_number, "line": i + 1, "token": token})
+        current = token_count(doc.render(), encoder)
+        # Timings are deliberately not persisted: identical inputs must produce
+        # identical logs as well as identical compressed documents.
+        log["passes"].append({"pass": pass_number, "accepted": accepted, "tokens": current})
+        print(f"  pass {pass_number}: accepted={accepted} tokens={current}", flush=True)
         if accepted == 0:
             break
 
     final = doc.render()
-    open(out_path, "w", encoding="utf-8").write(final if final.endswith("\n") else final + "\n")
+    if not final.endswith("\n"):
+        final += "\n"
+    if not chk.all_atoms_ok() or not chk.literals_ok():
+        print("!! final document violates constraints; refusing to publish")
+        return None
+    if log_path is None:
+        default_output = os.path.join(ROOT, "build", "compressed_v4_opt.md")
+        log_path = (
+            os.path.join(ROOT, "evidence", "optimizer_log.json")
+            if out_path == default_output else out_path + ".optimizer-log.json"
+        )
+    log_path = os.path.abspath(os.fspath(log_path))
+    if output_root is not None:
+        log_path = ensure_within(log_path, output_root)
+    if paths_refer_to_same_file(comp_path, log_path) or paths_refer_to_same_file(out_path, log_path):
+        raise AuditInputError("log and document outputs must be different files")
+    check_output(log_path, allow_optimizer_log=True)
     log["start_tokens"] = start_tokens
-    log["final_tokens"] = token_count(final)
+    log["final_tokens"] = token_count(final, encoder)
     log["rejected_count"] = len(log["rejected"])
     log["rejected"] = log["rejected"][:500]
-    os.makedirs(os.path.join(ROOT, "evidence"), exist_ok=True)
-    json.dump(log, open(os.path.join(ROOT, "evidence", "optimizer_log.json"), "w"), indent=1)
+    write_files_atomic({
+        out_path: final.encode("utf-8"), log_path: json_bytes(redact_structure(log)),
+    }, root=output_root)
     print(f"optimizer: {start_tokens} -> {log['final_tokens']} tokens, "
           f"{len(log['accepted'])} deletions accepted, {log['rejected_count']} rejected")
     return out_path
 
 
+def cli(argv=None) -> int:
+    default_source = os.path.join(ROOT, "build", "compressed_v3.md")
+    if not os.path.exists(default_source):
+        default_source = os.path.join(HOME, "OMNI-AUDIT_COMPRESSED.md")
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("src", nargs="?", default=default_source)
+    parser.add_argument("dst", nargs="?", default=os.path.join(ROOT, "build", "compressed_v4_opt.md"))
+    parser.add_argument("--log", dest="log_path")
+    parser.add_argument("--output-root", default=HOME)
+    parser.add_argument("--allow-tiktoken-network", action="store_true")
+    args = parser.parse_args(argv)
+    try:
+        result = optimize(
+            args.src, args.dst, encoders=None,
+            allow_network=args.allow_tiktoken_network, log_path=args.log_path,
+            output_root=args.output_root,
+        )
+    except (AuditInputError, OSError, TypeError, ValueError, TokenizerUnavailable) as exc:
+        print(f"optimizer blocked: {type(exc).__name__}")
+        return 2
+    return 0 if result is not None else 1
+
+
 if __name__ == "__main__":
-    src = sys.argv[1] if len(sys.argv) > 1 else os.path.join(ROOT, "build", "compressed_v3.md")
-    dst = sys.argv[2] if len(sys.argv) > 2 else os.path.join(ROOT, "build", "compressed_v4_opt.md")
-    optimize(src, dst)
+    sys.exit(cli())
